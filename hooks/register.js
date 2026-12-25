@@ -1085,10 +1085,11 @@ function messagesTokens(messages) {
 // so it is tested as a table of cases with no session (see the trimDecision tests).
 //
 // Prices are list USD per million tokens for reading the prompt cache and for writing it with the
-// 1-hour TTL (Anthropic's pricing page, checked 2026-11-14). Longest name first, so opus-5-5 wins
+// 1-hour TTL (Anthropic's pricing page, checked 2026-12-25). Longest name first, so opus-5-5 wins
 // over opus-5. A model that is not listed is never trimmed: a price is never guessed.
 const ENGINE_PRICES = [
   ['fable-5-2', 0.20, 16], ['fable-5-1', 0.25, 20],
+  ['opus-5-6', 0.20, 8], ['sonnet-5-6', 0.10, 4],
   ['opus-5-5', 0.20, 8], ['sonnet-5-5', 0.10, 4], ['haiku-5-5', 0.01, 0.20],
   ['opus-5', 0.50, 10], ['sonnet-5', 0.20, 4], ['haiku-4-5', 0.10, 2],
 ];
