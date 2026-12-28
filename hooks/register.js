@@ -185,7 +185,7 @@ const TROXY_TEAL = '#0a9e88';
 const UPDATE = { plugin: 'troxy-guard', key: 'update' }; // the newer version the "Update Troxy" button installs
 const CONNECT = { plugin: 'troxy-guard', key: 'connect' }; // the band's connect code until approved (the desktop app shows no status line)
 const ROUTE = { plugin: 'troxy-guard', key: 'route' }; // this step's model and effort, when Troxy changed them
-const ASK = { plugin: 'troxy-guard', key: 'ask' }; // the "Not good?" button: 'ask' after an answer, then 'offer' or 'enter'
+const ASK = { plugin: 'troxy-guard', key: 'ask' }; // the "Bad answer?" button: 'ask' after an answer, then 'offer' or 'enter'
 // The routing decision, for /troxy status. Not above the prompt: while Troxy is measured the line is the
 // same with and without it, or people judge an answer by the model they see (2026-12-27).
 function routeText(want, model) {
@@ -231,7 +231,7 @@ function sessionLine(t) {
 function savingsText(s, arm) {
   const calls = (s && s.calls) || 0, routed = (s && s.routed_calls) || 0;
   if (!calls) return undefined;
-  if (arm === 'holdout') return 'comparison stretch: Troxy is off here to measure its effect';
+  if (arm === 'holdout') return undefined; // statusText says it is resting
   return routed ? `${Math.max(1, Math.round(routed / calls * 100))}% of this session ran on a lighter model` : undefined; // nothing to say until a call moves
 }
 
@@ -361,6 +361,13 @@ async function composeConcise($, e, next) {
 const START = 'start'; // the CONNECT value that draws the two buttons
 // Stays in the row until the next prompt: the toast is gone before the person is back from the browser.
 const CONNECTED = 'Troxy is connected. It starts working on your next message.';
+// A chat that already has messages is left alone (first sight, routeStep), so it must not promise the next message.
+const CONNECTED_MID = 'Troxy is connected. It starts with your next new chat.';
+async function sayConnected($) {
+  const text = (await joinedMidChat($)) ? CONNECTED_MID : CONNECTED;
+  await $.state.set(CONNECT, text);
+  $.ui.toast(text);
+}
 const READY = 'Troxy is ready. Nothing sent yet. Type /troxy connect, or click Start above the message box.';
 async function offerStart($) {
   if (connecting) return;
@@ -437,8 +444,7 @@ async function connectDevice($) {
     if ((await troxyConfig($)).apiKey) {
       connecting.cancel(); connecting = null;
       $.ui.status(undefined);
-      await $.state.set(CONNECT, CONNECTED);
-      $.ui.toast(CONNECTED);
+      await sayConnected($);
       return;
     }
     let body = null;
@@ -462,8 +468,7 @@ async function connectDevice($) {
     await $.fs.write(path, JSON.stringify({ ...cfg, apiKey: body.key, agentName: body.name, reportUsage: cfg.reportUsage !== false, viaProxy: false }, null, 2));
     try { await $.process.run(['chmod', '600', path]); } catch {} // fs.write cannot set a mode
     $.ui.status(undefined);
-    await $.state.set(CONNECT, CONNECTED);
-    $.ui.toast(CONNECTED);
+    await sayConnected($);
   });
   return link;
 }
@@ -527,7 +532,7 @@ function reportRow({ sid, usage, requested, arm, cold, score, compact, compactAr
       // The decision engine's last decision and what it predicted (takeEngine), and re-reads of
       // files it shortened: predicted against actual, and the quality signal next to the saving.
       ...(engine ? { engine } : {}),
-      // A "Not good?" click, on the next row of any session: about an earlier answer, so it names its own stretch.
+      // A "Bad answer?" click, on the next row of any session: about an earlier answer, so it names its own stretch.
       ...(notGood ? { not_good: notGood } : {}) },
     surface: (surfaces || []).includes('desktop') ? 'desktop' : (surfaces || []).includes('terminal') ? 'terminal' : null,
   };
@@ -564,7 +569,7 @@ async function stretchOf($, sid) {
   try { return (await $.store.get(`stretch:${sid}`)) || null; } catch { return null; }
 }
 
-// "Not good?" (2026-12-27): the only sign we have of whether the answers are still good. Counted with the
+// "Bad answer?" (2026-12-27; the button said "Not good?" before 1.47.4): the only sign we have of whether the answers are still good. Counted with the
 // half the answer was in, so the two rates can be compared. Not a regret: while the comparison runs it
 // must not move the person's own limit. Only numbers and labels are kept, never what was asked.
 let lastText = ''; // the prompt to run again: in memory only, never stored or sent
@@ -663,15 +668,19 @@ async function flushReport($) {
 }
 
 // /troxy status: everything about this session's Troxy in one place.
-function statusText({ version, paused, allPaused = false, savings, rateLimits = [], compactOff = false, settingsOff = [], concise, engine = false, idleMin = ENGINE_NATIVE_TOKENS, engineSeen = null, armSet = null, route = null, shrunk = null }) {
-  const lines = [`Troxy ${version || ''}`.trim() + (allPaused ? ' · off on this machine' : ` · routing is ${paused ? 'off' : 'on'}`)];
+function statusText({ version, paused, allPaused = false, savings, rateLimits = [], compactOff = false, settingsOff = [], concise, engine = false, idleMin = ENGINE_NATIVE_TOKENS, engineSeen = null, armSet = null, route = null, shrunk = null, joined = false, resting = false }) {
+  const off = paused || allPaused, alone = !off && (joined || resting); // connected, but nothing changes in this chat
+  const lines = [`Troxy ${version || ''}`.trim() + (allPaused ? ' · off on this machine' : !alone ? ` · routing is ${paused ? 'off' : 'on'}`
+    : joined ? ' · starts with your next new chat' : ' · resting in this chat, to compare')];
   if (armSet) lines.push(`TEST ONLY: TROXY_ARM sets this session to a ${armSet === 'holdout' ? 'comparison' : 'treated'} stretch. Its usage rows carry no arm and stay out of the comparison. Unset TROXY_ARM for normal use.`);
   if (allPaused) lines.push('Everything is paused: no model, effort or subagent changes, no compaction, nothing kept awake.');
-  lines.push(`This session: ${[savings || 'nothing moved to a lighter model yet', route, shrunk].filter(Boolean).join(' · ')}`);
+  if (alone) lines.push(joined ? 'This chat already had messages when Troxy joined, so it is left as it is until a new chat or a break of about an hour.' : 'In a new chat or after a long break it can be on again.');
+  else lines.push(`This session: ${[savings || 'nothing moved to a lighter model yet', route, shrunk].filter(Boolean).join(' · ')}`);
   const meter = rateLimits.filter(w => WINDOW_LABEL[w.kind]).map(w => `${WINDOW_LABEL[w.kind]} ${Math.round(w.percentUsed)}%`);
   if (meter.length) lines.push(`Plan usage now: ${meter.join(' · ')}`);
-  lines.push('The model is picked at the start, after an hour idle or after a compaction, then kept (switching would rewrite the cache). Only a very hard prompt moves it back up to the model you picked. /model always wins.');
-  if (engine && !compactOff) {
+  if (!alone) lines.push('The model is picked at the start, after an hour idle or after a compaction, then kept (switching would rewrite the cache). Only a very hard prompt moves it back up to the model you picked. /model always wins.');
+  if (alone) { /* no compaction here either */ }
+  else if (engine && !compactOff) {
     lines.push('Engine mode is on (TROXY_ENGINE=1): when Claude Code compacts this session after about an hour idle, Troxy shortens old tool output instead of a summary replacing the conversation. Your messages and the answers are kept. Only a session that is a few steps from being summarized anyway gets Claude Code\'s own summary then, while that is still cheap. Troxy starts no compaction itself and keeps nothing awake (/troxy compact off).');
     lines.push(idleMin < ENGINE_NATIVE_TOKENS
       ? `It acts on idle sessions from ${Math.round(idleMin / 1000)}k to ${ENGINE_NATIVE_TOKENS / 1000}k tokens that use the one-hour prompt cache: Claude Code compacts no other session while idle. Past ${ENGINE_NATIVE_TOKENS / 1000}k, Claude Code's own summary runs, as without Troxy.`
@@ -996,6 +1005,15 @@ async function lastSentFor($, sid) {
 // The chat's last score, on disk for the same reason.
 async function lastScoreFor($, sid) {
   try { const v = await $.store.get(`score:${sid}`); return typeof v === 'number' ? v : null; } catch { return null; }
+}
+// True when Troxy leaves this chat alone because it already had messages when Troxy joined it: the record
+// says so, or there is no record yet and the chat already has context (the test routeStep makes).
+async function joinedMidChat($) {
+  try {
+    if (await labOn($)) return false;
+    const ls = await lastSentFor($, await $.session.id());
+    return ls ? Boolean(ls.firstSight) : ((((await $.session.usage()).context) || {}).tokens || 0) > 0;
+  } catch { return false; }
 }
 // True while this session is in a stretch that began at first sight (routeStep marks the record).
 async function firstSightStretch($) {
@@ -1782,7 +1800,7 @@ export function register(on) {
       if (await switchedOff($, k)) settingsOff.push(label);
     }
     const { value: connect } = await $.state.get(CONNECT);
-    if (connect && connect !== START && connect !== CONNECTED) return { text: connect };
+    if (connect && connect !== START && connect !== CONNECTED && connect !== CONNECTED_MID) return { text: connect };
     if (!(await connected($))) return { text: READY };
     return { text: statusText({ version: manifest.version, paused: r.paused || await switchedOff($, 'routing'), allPaused: await allOff($), savings: (await $.state.get(SAVINGS)).value, rateLimits: (await $.session.usage()).rateLimits,
       compactOff: Boolean(await $.store.get('compactOff')) || await switchedOff($, 'idle_compact'), settingsOff,
@@ -1790,7 +1808,7 @@ export function register(on) {
       idleMin: nativeIdleMin(await $.env.get('CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS')),
       engineSeen: await Promise.resolve($.store.get(`engine_seen:${await $.session.id()}`)).catch(() => null),
       route: (await $.state.get(ROUTE)).value, shrunk: ((await $.state.get(COMPACTED)).value || {}).text,
-      armSet: await forcedArm($) }) };
+      joined: await joinedMidChat($), resting: (await $.state.get(ARM)).value === 'holdout', armSet: await forcedArm($) }) };
   });
   // Routing fails open: a scorer or hook error must never break the session,
   // it just means the requested model is used as-is.
@@ -1834,7 +1852,7 @@ export function register(on) {
         button('again', 'Yes', () => runAgain($)), button('keep', 'No', () => $.state.set(ASK, null)));
     }
     if (ask === 'enter') return say('Troxy · Press Enter to run it again on the model you picked.');
-    return h(Box, { gap: 1 }, plain, ask ? button('not-good', 'Not good?', () => saidNotGood($)) : null, update ? button('update', 'Update Troxy', () => updateTroxy($)) : null);
+    return h(Box, { gap: 1 }, plain, ask ? button('not-good', 'Bad answer?', () => saidNotGood($)) : null, update ? button('update', 'Update Troxy', () => updateTroxy($)) : null);
   });
   // After the answer, so counting never delays a prompt.
   on('turn.complete', async ($, e, next) => {
