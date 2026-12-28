@@ -359,6 +359,8 @@ async function composeConcise($, e, next) {
 // Not connected yet: "Start" and "Not now" above the prompt. Nothing is sent before a click on Start (or a
 // typed /troxy connect); before, every new chat asked the server for a code, `claude -p` runs too.
 const START = 'start'; // the CONNECT value that draws the two buttons
+// Stays in the row until the next prompt: the toast is gone before the person is back from the browser.
+const CONNECTED = 'Troxy is connected. It starts working on your next message.';
 const READY = 'Troxy is ready. Nothing sent yet. Click Start above the message box, or type /troxy connect.';
 async function offerStart($) {
   if (connecting) return;
@@ -435,8 +437,8 @@ async function connectDevice($) {
     if ((await troxyConfig($)).apiKey) {
       connecting.cancel(); connecting = null;
       $.ui.status(undefined);
-      await $.state.set(CONNECT, null);
-      $.ui.toast('Troxy is connected. It starts working on your next message.');
+      await $.state.set(CONNECT, CONNECTED);
+      $.ui.toast(CONNECTED);
       return;
     }
     let body = null;
@@ -450,7 +452,7 @@ async function connectDevice($) {
     connecting.cancel(); connecting = null;
     if (body.status !== 'approved' || !body.key) {
       await $.state.set(CONNECT, START);
-      $.ui.toast('Troxy: the code ran out. Click Start for a new one.');
+      $.ui.toast('Troxy: the code ran out. Type /troxy connect for a new one.');
       return;
     }
     const path = `${home}/.troxy/config.json`;
@@ -460,8 +462,8 @@ async function connectDevice($) {
     await $.fs.write(path, JSON.stringify({ ...cfg, apiKey: body.key, agentName: body.name, reportUsage: cfg.reportUsage !== false, viaProxy: false }, null, 2));
     try { await $.process.run(['chmod', '600', path]); } catch {} // fs.write cannot set a mode
     $.ui.status(undefined);
-    await $.state.set(CONNECT, null);
-    $.ui.toast('Troxy is connected. It starts working on your next message.');
+    await $.state.set(CONNECT, CONNECTED);
+    $.ui.toast(CONNECTED);
   });
   return link;
 }
@@ -1780,7 +1782,7 @@ export function register(on) {
       if (await switchedOff($, k)) settingsOff.push(label);
     }
     const { value: connect } = await $.state.get(CONNECT);
-    if (connect && connect !== START) return { text: connect };
+    if (connect && connect !== START && connect !== CONNECTED) return { text: connect };
     if (!(await connected($))) return { text: READY };
     return { text: statusText({ version: manifest.version, paused: r.paused || await switchedOff($, 'routing'), allPaused: await allOff($), savings: (await $.state.get(SAVINGS)).value, rateLimits: (await $.session.usage()).rateLimits,
       compactOff: Boolean(await $.store.get('compactOff')) || await switchedOff($, 'idle_compact'), settingsOff,
@@ -1807,11 +1809,11 @@ export function register(on) {
     if (connect === START) {
       const { Box, Text, Button } = $.ui.resolve(e);
       if (!Box || !Button) return h(Text, { color: TROXY_TEAL }, 'Troxy is ready. Nothing sent yet. Type /troxy connect to start.');
-      return h(Box, { gap: 1 }, h(Text, { color: TROXY_TEAL }, 'Troxy is ready. Nothing sent yet.'),
+      // The typed way first in a terminal: it always works. Claude Code's classic view has no mouse, and Troxy
+      // cannot see which view this is.
+      return h(Box, { gap: 1 }, h(Text, { color: TROXY_TEAL }, e.surface === 'terminal' ? 'Troxy is ready. Type /troxy connect or click' : 'Troxy is ready. Nothing sent yet.'),
         h(Button, { key: 'start', label: 'Start', variant: 'primary', onPress: () => startTroxy($) }),
-        h(Button, { key: 'later', label: 'Not now', onPress: async () => { await $.store.set('notNow', true); await $.state.set(CONNECT, null); $.ui.toast('Troxy stays off. Type /troxy connect when you want it.'); } }),
-        // Claude Code's classic terminal view has no mouse, and Troxy cannot see which view this is.
-        e.surface === 'terminal' ? h(Text, { dimColor: true }, 'or /troxy connect') : null);
+        h(Button, { key: 'later', label: 'Not now', onPress: async () => { await $.store.set('notNow', true); await $.state.set(CONNECT, null); $.ui.toast('Troxy stays off. Type /troxy connect when you want it.'); } }));
     }
     if (connect) {
       const { Text, Link } = $.ui.resolve(e);
