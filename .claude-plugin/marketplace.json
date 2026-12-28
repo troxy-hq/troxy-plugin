@@ -7,10 +7,10 @@
     {
       "name": "troxy-guard",
       "source": "./",
-      "description": "Troxy keeps your Claude usage bar going longer."
+      "description": "Troxy aims to make your Claude Code limits last longer."
     }
   ],
   "metadata": {
-    "description": "Troxy for Claude Code: keeps your usage bar going longer."
+    "description": "Troxy for Claude Code: aims to make your limits last longer."
   }
 }
