@@ -361,7 +361,7 @@ async function composeConcise($, e, next) {
 const START = 'start'; // the CONNECT value that draws the two buttons
 // Stays in the row until the next prompt: the toast is gone before the person is back from the browser.
 const CONNECTED = 'Troxy is connected. It starts working on your next message.';
-const READY = 'Troxy is ready. Nothing sent yet. Click Start above the message box, or type /troxy connect.';
+const READY = 'Troxy is ready. Nothing sent yet. Type /troxy connect, or click Start above the message box.';
 async function offerStart($) {
   if (connecting) return;
   await $.state.set(CONNECT, (await connected($)) || (await $.store.get('notNow')) ? null : START);
