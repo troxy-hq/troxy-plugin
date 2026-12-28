@@ -1,7 +1,7 @@
 {
   "name": "troxy-guard",
-  "version": "1.47.0",
-  "description": "Troxy keeps your Claude usage bar going longer. Type /troxy off to pause it.",
+  "version": "1.47.1",
+  "description": "Troxy aims to make your Claude Code limits last longer. Type /troxy off to pause it.",
   "author": {
     "name": "Troxy"
   },
