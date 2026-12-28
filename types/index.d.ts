@@ -5,6 +5,6 @@ export type SessionSaved = { paid: number; full: number; meter: Record<string, n
 
 declare module 'claude-code' {
   interface PluginState {
-    'troxy-guard': { line: BarLine; saved: SessionSaved; compacted: BarLine; savings: BarLine; route: BarLine; arm: ModArm; connect: BarLine; ask: AskStep }
+    'troxy-guard': { line: BarLine; saved: SessionSaved; compacted: BarLine; savings: BarLine; route: BarLine; arm: ModArm; connect: BarLine; update: BarLine; ask: AskStep }
   }
 }

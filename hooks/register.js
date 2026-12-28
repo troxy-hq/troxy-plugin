@@ -182,6 +182,7 @@ const LINE = { plugin: 'troxy-guard', key: 'line' };
 const SAVINGS = { plugin: 'troxy-guard', key: 'savings' }; // the band's compression + trimming text
 const SAVED = { plugin: 'troxy-guard', key: 'saved' }; // { paid, full, meter }; survives a troxy update
 const TROXY_TEAL = '#0a9e88';
+const UPDATE = { plugin: 'troxy-guard', key: 'update' }; // the newer version the "Update Troxy" button installs
 const CONNECT = { plugin: 'troxy-guard', key: 'connect' }; // the band's connect code until approved (the desktop app shows no status line)
 const ROUTE = { plugin: 'troxy-guard', key: 'route' }; // this step's model and effort, when Troxy changed them
 const ASK = { plugin: 'troxy-guard', key: 'ask' }; // the "Not good?" button: 'ask' after an answer, then 'offer' or 'enter'
@@ -355,7 +356,52 @@ async function composeConcise($, e, next) {
   } catch { return r; }
 }
 
-// No key yet: ask api.troxy.io for a code, show it, and poll until the person approves it on
+// Not connected yet: "Start" and "Not now" above the prompt. Nothing is sent before a click on Start (or a
+// typed /troxy connect); before, every new chat asked the server for a code, `claude -p` runs too.
+const START = 'start'; // the CONNECT value that draws the two buttons
+const READY = 'Troxy is ready. Nothing sent yet. Click Start above the message box, or type /troxy connect.';
+async function offerStart($) {
+  if (connecting) return;
+  await $.state.set(CONNECT, (await connected($)) || (await $.store.get('notNow')) ? null : START);
+}
+// Where no browser opens (a remote machine), the link in the row is enough. Only Troxy's own page is ever opened.
+async function openPage($, link) {
+  if (!link.startsWith('https://dash.troxy.io/')) return false;
+  for (const argv of [['open', link], ['xdg-open', link], ['rundll32', 'url.dll,FileProtocolHandler', link]]) {
+    try { if ((await $.process.run(argv, { timeoutMs: 5000 })).exitCode === 0) return true; } catch {}
+  }
+  return false;
+}
+async function startTroxy($) {
+  const link = await connectDevice($);
+  if (link) await openPage($, link);
+}
+
+// "Update Troxy": the same command a person would type. Auto-update is off for plugins outside Anthropic's own.
+function newerThan(a, b) {
+  const p = (v) => (/^\d+\.\d+\.\d+$/.test(v || '') ? v.split('.').map(Number) : null), x = p(a), y = p(b);
+  if (!x || !y) return false;
+  const i = x.findIndex((n, k) => n !== y[k]);
+  return i >= 0 && x[i] > y[i];
+}
+let updatedTo = null; // installed from here; it runs from the next chat, so this chat stops asking
+async function noteUpdate($, latest) {
+  await $.state.set(UPDATE, latest !== updatedTo && newerThan(latest, await addonVersionOf($)) ? latest : null);
+}
+async function updateTroxy($) {
+  const { value: latest } = await $.state.get(UPDATE);
+  await $.state.set(UPDATE, null); // one click, one update
+  updatedTo = latest;
+  const cli = /[\\/]skills[\\/]troxy-guard/.test($.plugin.root || ''); // installed with the CLI, not as a plugin
+  $.ui.toast('Troxy: updating...');
+  let ok = false;
+  if (!cli) try { ok = (await $.process.run(['claude', 'plugin', 'update', 'troxy-guard@troxy'], { timeoutMs: 60000 })).exitCode === 0; } catch {}
+  $.ui.toast(ok ? 'Troxy is updated. The new version starts in your next chat.'
+    : cli ? 'To update Troxy, run "troxy update" in a terminal.'
+      : 'Troxy could not update itself. Type /plugin, open Installed, pick troxy-guard and choose Update now.');
+}
+
+// After Start: ask api.troxy.io for a code, show it, and poll until the person approves it on
 // dash.troxy.io/activate. The key then lands in ~/.troxy/config.json (0600), no copy-paste.
 let connecting = null;
 // A connect that cannot start says so (launch re-review 2026-11-12): before, no code and no error
@@ -365,6 +411,7 @@ async function connectFailed($, why) {
   try { $.ui.status(msg); } catch {}
   try { await $.state.set(CONNECT, msg); } catch {}
 }
+// Resolves to the link, or nothing when there is none to open.
 async function connectDevice($) {
   if (connecting) return;
   if ((await troxyConfig($)).apiKey) { await $.state.set(CONNECT, null); return; }
@@ -380,10 +427,7 @@ async function connectDevice($) {
     start = JSON.parse(res.text); // $.http.fetch gives text, no .json()
   } catch { await connectFailed($, 'Troxy could not be reached'); return; }
   const link = `${start.verification_uri}?code=${start.user_code}`;
-  const ask = `Connect Troxy: open ${link} and approve code ${start.user_code}`;
-  $.ui.status(ask);
-  $.ui.toast(ask);
-  await $.state.set(CONNECT, ask);
+  await $.state.set(CONNECT, `Troxy: finish in your browser, code ${start.user_code}. No page? Open ${link}`);
   const until = Date.now() + start.expires_in * 1000;
   connecting = $.clock.every(Math.max(5, start.interval || 5) * 1000, async () => {
     // Another open session on this machine was approved first: the key is in config.json, so this
@@ -405,9 +449,8 @@ async function connectDevice($) {
     if (body.status === 'pending' && Date.now() < until) return;
     connecting.cancel(); connecting = null;
     if (body.status !== 'approved' || !body.key) {
-      const gone = 'Troxy: the connect code expired. Type /troxy connect for a new one.';
-      $.ui.status(gone);
-      await $.state.set(CONNECT, gone);
+      await $.state.set(CONNECT, START);
+      $.ui.toast('Troxy: the code ran out. Click Start for a new one.');
       return;
     }
     const path = `${home}/.troxy/config.json`;
@@ -420,6 +463,7 @@ async function connectDevice($) {
     await $.state.set(CONNECT, null);
     $.ui.toast('Troxy is connected. It starts working on your next message.');
   });
+  return link;
 }
 
 async function troxyFetch($, url, init = {}) {
@@ -1701,7 +1745,7 @@ export function register(on) {
     if (file) { lastNote = `${sid}:{}`; await $.fs.write(file, '{}'); }
     $.ui.status(undefined); // the bar moved to the band above the prompt
     try { if (!(await $.store.get('connectors_since'))) await $.store.set('connectors_since', await $.clock.now()); } catch {}
-    connectDevice($).catch(() => {}); // first run without a key: show a connect code
+    await offerStart($).catch(() => {}); // first run without a key: nothing is sent before Start
     armCompact($, COMPACT_IDLE_MS); // a hot reload cancels the old timer
     return next(e);
   });
@@ -1722,7 +1766,7 @@ export function register(on) {
     if (/^\s*connect\s*$/i.test(String(e.args || ''))) {
       if (await connected($)) return { text: 'Troxy is already connected on this machine.' };
       if (connecting) { connecting.cancel(); connecting = null; }
-      await connectDevice($);
+      await startTroxy($);
       const { value: c } = await $.state.get(CONNECT);
       return { text: c || 'Troxy: no connect code yet. Try /troxy connect again in a minute.' };
     }
@@ -1736,7 +1780,8 @@ export function register(on) {
       if (await switchedOff($, k)) settingsOff.push(label);
     }
     const { value: connect } = await $.state.get(CONNECT);
-    if (connect) return { text: connect };
+    if (connect && connect !== START) return { text: connect };
+    if (!(await connected($))) return { text: READY };
     return { text: statusText({ version: manifest.version, paused: r.paused || await switchedOff($, 'routing'), allPaused: await allOff($), savings: (await $.state.get(SAVINGS)).value, rateLimits: (await $.session.usage()).rateLimits,
       compactOff: Boolean(await $.store.get('compactOff')) || await switchedOff($, 'idle_compact'), settingsOff,
       concise: await conciseOn($).catch(() => false), engine: await engineOn($).catch(() => false),
@@ -1757,7 +1802,17 @@ export function register(on) {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const { value: line } = await $.state.get(LINE); // subscribes the band to the line
     const { value: ask } = await $.state.get(ASK);
+    const { value: update } = await $.state.get(UPDATE);
     const { value: connect } = await $.state.get(CONNECT);
+    if (connect === START) {
+      const { Box, Text, Button } = $.ui.resolve(e);
+      if (!Box || !Button) return h(Text, { color: TROXY_TEAL }, 'Troxy is ready. Nothing sent yet. Type /troxy connect to start.');
+      return h(Box, { gap: 1 }, h(Text, { color: TROXY_TEAL }, 'Troxy is ready. Nothing sent yet.'),
+        h(Button, { key: 'start', label: 'Start', variant: 'primary', onPress: () => startTroxy($) }),
+        h(Button, { key: 'later', label: 'Not now', onPress: async () => { await $.store.set('notNow', true); await $.state.set(CONNECT, null); $.ui.toast('Troxy stays off. Type /troxy connect when you want it.'); } }),
+        // Claude Code's classic terminal view has no mouse, and Troxy cannot see which view this is.
+        e.surface === 'terminal' ? h(Text, { dimColor: true }, 'or /troxy connect') : null);
+    }
     if (connect) {
       const { Text, Link } = $.ui.resolve(e);
       const url = (connect.match(/https:\/\/\S+/) || [])[0];
@@ -1765,19 +1820,19 @@ export function register(on) {
       const [before, after] = connect.split(url); // the link is clickable; plain text is not
       return h(Text, { color: TROXY_TEAL }, before, h(Link, { href: url }, url), after);
     }
-    if ((!line && !ask) || e.props.hasSurvey) return next(e);
+    if ((!line && !ask && !update) || e.props.hasSurvey) return next(e);
     // The same line in both halves: what Troxy did, and that it is off here, are in /troxy status.
     const { Box, Text, Button } = $.ui.resolve(e);
     const say = (text) => h(Text, { color: TROXY_TEAL }, text);
     const plain = say(line ? `Troxy · ${line}` : 'Troxy');
-    if (!ask || !Box || !Button) return plain;
+    if ((!ask && !update) || !Box || !Button) return plain;
     const button = (key, label, onPress) => h(Button, { key, label, onPress });
     if (ask === 'offer') {
       return h(Box, { gap: 1 }, say('Troxy · Run it again on the model you picked? It uses more of your limit.'),
         button('again', 'Yes', () => runAgain($)), button('keep', 'No', () => $.state.set(ASK, null)));
     }
     if (ask === 'enter') return say('Troxy · Press Enter to run it again on the model you picked.');
-    return h(Box, { gap: 1 }, plain, button('not-good', 'Not good?', () => saidNotGood($)));
+    return h(Box, { gap: 1 }, plain, ask ? button('not-good', 'Not good?', () => saidNotGood($)) : null, update ? button('update', 'Update Troxy', () => updateTroxy($)) : null);
   });
   // After the answer, so counting never delays a prompt.
   on('turn.complete', async ($, e, next) => {
@@ -1788,6 +1843,7 @@ export function register(on) {
     let savings = null;
     try {
       savings = await fetchSavings($);
+      if (savings) await noteUpdate($, savings.latest_addon);
       if (savings) await $.state.set(SAVINGS, savingsText(savings, (await $.state.get(ARM)).value) || null);
     } catch {} // a missed fetch only leaves the band as it was
     if (turn) {
@@ -1819,4 +1875,4 @@ export function register(on) {
 }
 
 // Exported for tests only - not part of the mod's runtime contract.
-export const _internal = { tierOf, fableOn, newRules, HARD_CUT, earlierPrompts, isFirstChat, noteConnector, saidNotGood, runAgain, takeNotGood, bigCompactTokens, newestVersion, newestOn, labOn, onCompact, engineCompact, nativeIdleMin, idleFor, coldNext, ENGINE_IDLE_MS, ENGINE_NATIVE_TOKENS, ENGINE_NEAR_LIMIT, ENGINE_PREPARED_SLACK, noteReread, takeEngine, engineOn, engineAfterTurn, trimmedFiles, sittingSteps, takeLastEngine: () => lastEngine, trimDecision, enginePrice, ENGINE_MARGIN, ENGINE_DEFAULT_STEPS, ENGINE_MIN_TRIM_TOKENS, homeDir, isScript, composeConcise, conciseOn, conciseBySession, CONCISE, holdoutDraw, sessionArm, forcedArm, connectDevice, clearHint, clearFlags, effortSwapOn, effortText, EFFORT_DEFAULT, compressedSince, recalledSince, stepEffort, reportRow, noteStep, flushReport, pendingRows: () => pending, troxyConfig, logSent, askedFor, rememberAsked, asked, armCompact, cancelCompact, afterTurnDelay, bigCompactOn, bigSession, firstSightStretch, connected, idleCompact, switchedOff, parseScore, asRequest, pickModel, troxyCommand, modRouteFile, estimateTokens, MODELS, savedLine, routeText, sessionLine, addTurn, withKept, statusText, compactPlan, savingsText, fetchSavings, scorePrompt, routeStep, routeSpawn, subagentTarget, userCut, noteRegret, cutFor, lastRouted, maskMessages, messagesTokens, maskCompact, pinModel, pins, connectFailed, addonVersionOf, stretchOf, allOff, leversOff, compactBlocked, afterAnswerAllowed, setInteractive: (v) => { interactive = v; }, subAgents, stepModel, lastSent, lastAsked };
+export const _internal = { offerStart, startTroxy, openPage, newerThan, noteUpdate, updateTroxy, READY, START, tierOf, fableOn, newRules, HARD_CUT, earlierPrompts, isFirstChat, noteConnector, saidNotGood, runAgain, takeNotGood, bigCompactTokens, newestVersion, newestOn, labOn, onCompact, engineCompact, nativeIdleMin, idleFor, coldNext, ENGINE_IDLE_MS, ENGINE_NATIVE_TOKENS, ENGINE_NEAR_LIMIT, ENGINE_PREPARED_SLACK, noteReread, takeEngine, engineOn, engineAfterTurn, trimmedFiles, sittingSteps, takeLastEngine: () => lastEngine, trimDecision, enginePrice, ENGINE_MARGIN, ENGINE_DEFAULT_STEPS, ENGINE_MIN_TRIM_TOKENS, homeDir, isScript, composeConcise, conciseOn, conciseBySession, CONCISE, holdoutDraw, sessionArm, forcedArm, connectDevice, clearHint, clearFlags, effortSwapOn, effortText, EFFORT_DEFAULT, compressedSince, recalledSince, stepEffort, reportRow, noteStep, flushReport, pendingRows: () => pending, troxyConfig, logSent, askedFor, rememberAsked, asked, armCompact, cancelCompact, afterTurnDelay, bigCompactOn, bigSession, firstSightStretch, connected, idleCompact, switchedOff, parseScore, asRequest, pickModel, troxyCommand, modRouteFile, estimateTokens, MODELS, savedLine, routeText, sessionLine, addTurn, withKept, statusText, compactPlan, savingsText, fetchSavings, scorePrompt, routeStep, routeSpawn, subagentTarget, userCut, noteRegret, cutFor, lastRouted, maskMessages, messagesTokens, maskCompact, pinModel, pins, connectFailed, addonVersionOf, stretchOf, allOff, leversOff, compactBlocked, afterAnswerAllowed, setInteractive: (v) => { interactive = v; }, subAgents, stepModel, lastSent, lastAsked };
