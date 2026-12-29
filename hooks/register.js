@@ -1561,6 +1561,7 @@ async function engineAfterTurn($) {
 // The summary for Troxy's own shrink, asked of the model the chat is warm on, so the whole chat is
 // read from the cache. null when it can't be had: Claude Code then writes its own.
 const SUMMARY_MIN_CHARS = 200;
+const SUMMARY_MAX_TOKENS = 8000;
 const summaryPrompt = (keep) => `This conversation is about to be replaced by a summary, and the work goes on from the summary alone. Write that summary now, as plain text. You have no tools.
 Include, in this order:
 1. What the user asked for, with every constraint, preference and correction they gave, in their own words where the wording matters.
@@ -1568,13 +1569,20 @@ Include, in this order:
 3. Decisions and the reasons for them, and errors with how they were fixed.
 4. What is not done or not verified, and the next step if the user already asked for one.
 Do not invent anything. Leave out file contents that can simply be read again.${keep ? `\n${keep}` : ''}`;
+// Why the last warm summary was not used, kept in the add-on's own store (nothing is sent), so a
+// failure that leaves no trace in the report can still be read afterwards.
+async function shrinkFailed($, why) {
+  try { await $.store.set('shrink_fail', { at: await $.clock.now(), why: String(why).slice(0, 160) }); } catch {}
+}
 async function warmSummary($, e) {
   const sid = await $.session.id();
   const ls = await lastSentFor($, sid);
-  if (!ls || !ls.model) return null;
+  if (!ls || !ls.model) { await shrinkFailed($, 'no_last_step'); return null; }
   const tokens = Number((((await $.session.usage()).context) || {}).tokens) || 0;
-  const r = await $.model.complete({ from: {}, model: ls.model, prompt: summaryPrompt(e.instructions), maxTokens: 8000, timeoutMs: 180000 });
-  if (!r || !r.isAnswered || !r.usage) return null;
+  let r;
+  try { r = await $.model.complete({ from: {}, model: ls.model, prompt: summaryPrompt(e.instructions), maxTokens: SUMMARY_MAX_TOKENS, timeoutMs: 180000 }); }
+  catch (err) { await shrinkFailed($, `call_failed: ${(err && err.message) || err}`); throw err; }
+  if (!r || !r.isAnswered || !r.usage) { await shrinkFailed($, `not_answered: ${(r && r.reason) || 'no usage'}`); return null; }
   const u = r.usage;
   // An older Claude Code may not know `from` and answer without the chat: never install that.
   const read = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
@@ -1583,16 +1591,40 @@ async function warmSummary($, e) {
   compacting = true; // the row says compact: its cost counts against what Troxy saves, installed or not
   try { await noteStep($, { usage: { model: ls.model, ...u } }, { requested: await askedFor($, sid, await $.session.model(), false), arm: await sessionArm($, sid), cold: false, score: null }); }
   catch {} finally { compacting = false; }
-  if (!good) return null;
+  if (!good) { await shrinkFailed($, `summary_unusable: read ${read} of ${tokens} tokens, ${text.length} chars`); return null; }
   const messages = [{ role: 'user', text: `This conversation continues from an earlier part that was replaced by this summary to save space:\n\n${text}`, toolUses: [] }];
   try { await $.state.set(COMPACTED, { at: await $.clock.now(), text: `compacted this session from ${Math.round(tokens / 1000)}k tokens` }); } catch {}
   return { messages, tokensBefore: tokens };
 }
 
+// Troxy started this shrink but its own summary failed, so Claude Code wrote one. The chat was shrunk
+// all the same, so it is reported, as a summary that read the whole chat uncached and wrote the most
+// it may: Claude Code's own call is not visible from here, and a high cost can only make the credit
+// smaller, never larger.
+async function noteFallbackShrink($, tokens) {
+  if (!tokens) return;
+  const sid = await $.session.id();
+  const ls = await lastSentFor($, sid);
+  const now = await $.session.model();
+  const model = (ls && ls.model) || now;
+  if (!model) return;
+  compacting = true;
+  try { await noteStep($, { usage: { model, input_tokens: 0, output_tokens: SUMMARY_MAX_TOKENS, cache_read_input_tokens: 0, cache_creation_input_tokens: tokens } }, { requested: await askedFor($, sid, now, false), arm: await sessionArm($, sid), cold: false, score: null }); }
+  finally { compacting = false; }
+  try { await $.state.set(COMPACTED, { at: await $.clock.now(), text: `compacted this session from ${Math.round(tokens / 1000)}k tokens` }); } catch {}
+}
+
 async function onCompact($, e, next) {
   let r = null;
-  if (ownShrink && e.trigger === 'manual' && !e.agentId) try { r = await warmSummary($, e); } catch {}
+  const own = ownShrink && e.trigger === 'manual' && !e.agentId;
+  let before = 0;
+  if (own) {
+    try { before = Number((((await $.session.usage()).context) || {}).tokens) || 0; } catch {}
+    try { r = await warmSummary($, e); } catch {}
+  }
+  const warm = Boolean(r);
   if (!r) try { r = await maskCompact($, e, next); } catch (err) { if (next.called) throw err; r = await next(e); }
+  if (own && !warm && r && !r.skip) await noteFallbackShrink($, before).catch(() => {});
   // Compacted: the next step is a cold moment. In engine mode only when something was installed:
   // a skip or a precompute leaves the conversation, and its cache, as they are.
   const installed = Boolean(r && r.messages) && e.trigger !== 'precompute';
