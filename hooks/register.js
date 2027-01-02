@@ -577,7 +577,7 @@ let lastAnswer = null; // { sid, arm, score, lighter } of the main chat's last s
 async function noteNotGood($) {
   const a = lastAnswer;
   if (!a) return;
-  const counted = !(await forcedArm($)) && !(await isFirstChat($, a.sid));
+  const counted = !(await uncounted($, a.sid));
   const stretch = counted ? await stretchOf($, a.sid) : null;
   const click = { ...(counted && a.arm ? { arm: a.arm } : {}), ...(stretch && stretch.id ? { stretch_id: stretch.id } : {}), ...(a.score == null ? {} : { score: a.score }), lighter: a.lighter ? 1 : 0 };
   await $.store.set('not_good', [...((await $.store.get('not_good')) || []), click].slice(-20));
@@ -628,8 +628,8 @@ async function noteStep($, result, meta) {
   const mask = lastMask; lastMask = null;
   const clear = await clearFlags($, sid, await $.clock.now());
   const addonVersion = await addonVersionOf($), engine = takeEngine();
-  // An arm set by TROXY_ARM (test only) or the first chat is not a draw: the row carries no arm and no stretch.
-  const forced = (await forcedArm($)) || (await isFirstChat($, sid));
+  // Not a draw (see uncounted): the row carries no arm and no stretch.
+  const forced = await uncounted($, sid);
   if (forced) meta = { ...meta, arm: null, subArm: null, cutArm: null };
   const stretch = forced ? null : await stretchOf($, sid);
   const notGood = await takeNotGood($);
@@ -1025,7 +1025,9 @@ const coldNext = new Set();
 // One router per session, measured: a holdout session is never routed (the proxy
 // doesn't route mod sessions either), so treated vs holdout is a clean A/B.
 const ARM = { plugin: 'troxy-guard', key: 'arm' };
-const holdoutDraw = { fraction: 0.5, firstChat: true }; // 50/50 so one user's own sessions give a real routed-vs-untouched comparison; tests set it
+// Since 1.48.0 Troxy is on in every chat (Gilad, 2027-01-02): compare is false, nothing is drawn, and the
+// rows carry no arm, so they never mix with the 50/50 comparison that ran before. compare: true brings it back.
+const holdoutDraw = { compare: false, fraction: 0.5, firstChat: true }; // tests set it
 
 // One arm for everything Troxy does (1.41.0): a holdout stretch gets nothing (no routing,
 // compaction, effort, subagent models, masking, /clear hint), a treated one gets all of it,
@@ -1052,6 +1054,12 @@ async function forcedArm($) {
 // the first one); 'none' on a machine that used Troxy before this existed (features came with an answer).
 async function isFirstChat($, sid) {
   try { return (await $.store.get('first_chat')) === String(sid); } catch { return false; }
+}
+// Rows that must stay out of the comparison: a set arm (test only), the first chat, or no draw at all.
+async function uncounted($, sid) {
+  if ((await forcedArm($)) || (await isFirstChat($, sid))) return true;
+  if (holdoutDraw.compare) return false;
+  try { return (await $.store.get(`arm:${sid}`)) == null; } catch { return true; }
 }
 async function claimFirstChat($, sid, joined) {
   if (!holdoutDraw.firstChat) return false;
@@ -1080,6 +1088,11 @@ async function sessionArm($, sid, { gap = false, joined = false } = {}) {
   const drawnThisGap = typeof at === 'number' && (!ls || at > ls.at);
   if ((arm === 'holdout' || arm === 'treated') && (drawnThisGap || (!gap && ls && now - ls.at < WARM_MS))) return arm;
   if (!arm && !ls && await claimFirstChat($, sid, joined)) return 'treated';
+  // A stretch drawn by an older version ends at the next long break, here; from then on Troxy is always on.
+  if (!holdoutDraw.compare) {
+    if (arm != null) try { await $.store.set(`arm:${sid}`, null); await $.store.set(`arm_at:${sid}`, null); await $.store.set(`stretch:${sid}`, null); } catch {}
+    return 'treated';
+  }
   const prevArm = arm === 'holdout' || arm === 'treated' ? arm : null;
   arm = Math.random() < holdoutDraw.fraction ? 'holdout' : 'treated';
   try { await $.store.set(`arm:${sid}`, arm); await $.store.set(`arm_at:${sid}`, now); } catch {}
@@ -1182,7 +1195,7 @@ function subagentTarget({ arm, subagentType, model, fork, isTeammate, parentMode
 }
 async function routeSpawn($, e, next) {
   let arm = null, off = true;
-  try { const sid = await $.session.id(); arm = (await forcedArm($)) || ((await isFirstChat($, sid)) ? 'treated' : await $.store.get(`arm:${sid}`)); off = !(await connected($)) || await routingOff($); } catch {}
+  try { const sid = await $.session.id(); arm = (await forcedArm($)) || ((await uncounted($, sid)) ? 'treated' : await $.store.get(`arm:${sid}`)); off = !(await connected($)) || await routingOff($); } catch {}
   let target = off ? null : subagentTarget({ ...e, arm, fable: await fableOn($).catch(() => false) });
   // A named old version moves to the newest: a new helper has no cache to lose. A fork shares its
   // parent's cache, and a resumed helper may still have its own.
