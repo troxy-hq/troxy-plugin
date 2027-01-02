@@ -23,7 +23,7 @@ const RANK = { haiku: 0, sonnet: 1, opus: 2, fable: 3 };
 // prompt (above 0.85) keeps the requested model.
 const BANDS = [[0.85, 'sonnet']];
 // A Fable user's hard prompts go to Opus and only the very hardest stay on Fable. A starting guess,
-// off unless TROXY_FABLE=1 until the lab has a result.
+// never measured on Fable. On since 1.49.0 (Gilad, 2027-01-02); TROXY_FABLE=0 turns it off.
 const FABLE_OPUS_CUT = 0.95;
 // The rules since 1.46.0 (TROXY_NEW_RULES=0: the ones before, for the lab). Three parts, never one alone:
 //   - After a break a prompt without a score of its own uses the chat's last one. Before, "continue"
@@ -35,7 +35,8 @@ const FABLE_OPUS_CUT = 0.95;
 // (2026-12-27). It does not move per person (userCut). TROXY_HARD_CUT sets another one for a test.
 // ponytail: those are lab prompts; set it again from route_score once testers have a few hundred.
 const HARD_CUT = 0.79;
-// Haiku band, off unless switched on (config haikuBand, or TROXY_HAIKU_BAND=1 for an A/B run):
+// Haiku band, on since 1.49.0 (lab 2027-01-02: 15 of 15 right, easy chats over 90% cheaper).
+// TROXY_HAIKU_BAND=0 or config haikuBand: false turns it off:
 // an easy prompt from a Sonnet session goes to Haiku 5.5. The 10-15 rejection was Haiku 4.5.
 // Sonnet sessions only; Opus keeps the bands above.
 const HAIKU_BANDS = [[0.2, 'haiku']];
@@ -65,27 +66,27 @@ function tierOf(model) {
   return null;
 }
 
-// An old version and the newest one of the same family: same or lower list price, and the cache
+// An old version and a newer one of the same family: same or lower list price, and the cache
 // reads at half price or less (ENGINE_PRICES). Exact Anthropic ids only, with an optional date or
 // [1m]; a Bedrock id, an alias or a newer version is left alone.
-const NEWEST = { 'claude-opus-5': 'claude-opus-5-6', 'claude-sonnet-5': 'claude-sonnet-5-6' };
+const NEWEST = { 'claude-opus-5': 'claude-opus-5-5', 'claude-sonnet-5': 'claude-sonnet-5-6' };
 function newestVersion(model) {
   const m = /^(claude-(?:opus|sonnet)-5)(?:-\d{8})?(\[1m\])?$/.exec(model || '');
   return m ? NEWEST[m[1]] + (m[2] || '') : model;
 }
-// Off unless TROXY_NEWEST=1, until the lab has a result. Never on another cloud: its ids can look
+// On since 1.49.0; TROXY_NEWEST=0 turns it off. Never on another cloud: its ids can look
 // the same (Vertex), and the newest version may not be enabled there.
-// ponytail: Opus 5.6 also refuses an organization with zero data retention (400), which Troxy cannot
-// see from here. Solve that before this is on for users.
+// Opus 5 goes to 5.5, not 5.6: Opus 5.6 refuses an organization with zero data retention (400),
+// which Troxy cannot see from here.
 async function newestOn($) {
-  if ((await $.env.get('TROXY_NEWEST')) !== '1') return false;
+  if ((await $.env.get('TROXY_NEWEST')) === '0') return false;
   // The names are spelled out: the validator wants a literal in every $.env.get.
   return !((await $.env.get('CLAUDE_CODE_USE_BEDROCK')) || (await $.env.get('CLAUDE_CODE_USE_VERTEX')) || (await $.env.get('CLAUDE_CODE_USE_FOUNDRY'))
     || (await $.env.get('CLAUDE_CODE_USE_MANTLE')) || (await $.env.get('CLAUDE_CODE_USE_ANTHROPIC_AWS')));
 }
 
 async function fableOn($) {
-  return (await $.env.get('TROXY_FABLE')) === '1';
+  return (await $.env.get('TROXY_FABLE')) !== '0';
 }
 
 // The rules' limit, or null for the ones before 1.46.0.
@@ -965,9 +966,17 @@ async function scorePrompt($, e, next) {
   if (text.trimStart().startsWith('/') || (!rules && seen && text.length < SCORER_MIN_CHARS_IN_CONTEXT)) return next(e);
   let prompt = asRequest(text.slice(0, SCORER_PROMPT_CHARS)), system = SCORER_SYSTEM;
   if (rules && seen) {
-    // On Sonnet or Haiku the score of a short prompt changes nothing: no wait for it.
+    // When Haiku was asked for, or Sonnet with no Haiku in play, the score of a short prompt changes
+    // nothing: no wait for it. A Sonnet chat that is on Haiku, or whose last score could put it there
+    // after a break, does need it: "now redesign the login" is short too.
     if (text.length < SCORER_MIN_CHARS_IN_CONTEXT) try {
-      if (['sonnet', 'haiku'].includes(tierOf(await askedFor($, sid, await $.session.model(), false)))) return next(e);
+      const t = tierOf(await askedFor($, sid, await $.session.model(), false));
+      if (t === 'haiku') return next(e);
+      if (t === 'sonnet') {
+        const ls = await lastSentFor($, sid), last = await lastScoreFor($, sid);
+        const mayBeHaiku = tierOf(ls && ls.model) === 'haiku' || (last != null && last <= HAIKU_BANDS[0][0]);
+        if (!mayBeHaiku || !(await haikuBandOn($))) return next(e);
+      }
     } catch {}
     let earlier = [];
     try { earlier = earlierPrompts(await $.session.messages({ last: 200 }), text); } catch {}
@@ -1175,8 +1184,9 @@ function effortText(asked, sent) {
 }
 
 async function haikuBandOn($) {
-  if ((await $.env.get('TROXY_HAIKU_BAND')) === '1') return true;
-  return Boolean((await troxyConfig($)).haikuBand);
+  const v = await $.env.get('TROXY_HAIKU_BAND');
+  if (v === '0' || v === '1') return v === '1';
+  return (await troxyConfig($)).haikuBand !== false;
 }
 
 // Subagent routing at spawn: a new subagent has no warm cache to lose, so its model is
